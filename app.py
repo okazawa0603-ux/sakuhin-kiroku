@@ -57,7 +57,7 @@ def insert_viewing(connection, work_id, viewed_date, rating, memo):
 
 
 def refresh_work_summary(connection, work_id):
-    """最新の履歴を、編集タブ互換の作品情報にも反映する。"""
+    """最新の履歴を作品情報にも反映する。"""
     latest = connection.execute(
         """
         SELECT rating, memo FROM viewings
@@ -254,44 +254,17 @@ def save_new_work(work):
             refresh_work_summary(connection, work_id)
 
 
-def update_work(work_id, work):
-    """作品情報を更新し、評価・日付・メモは最新履歴として編集する。"""
+def update_work_info(work_id, title, reading, genre, progress):
+    """作品名・よみがな・ジャンル・進捗メモだけを更新する。"""
     with database() as connection:
         connection.execute(
             """
             UPDATE works
-            SET title = :title, reading = :reading, genre = :genre,
-                times_seen = :times_seen, progress = :progress
-            WHERE id = :id
+            SET title = ?, reading = ?, genre = ?, progress = ?
+            WHERE id = ?
             """,
-            {**work, "id": work_id},
+            (title, reading, genre, progress, work_id),
         )
-        latest = connection.execute(
-            """
-            SELECT id FROM viewings
-            WHERE work_id = ?
-            ORDER BY created_at DESC, id DESC
-            LIMIT 1
-            """,
-            (work_id,),
-        ).fetchone()
-        if latest:
-            connection.execute(
-                """
-                UPDATE viewings SET viewed_date = ?, rating = ?, memo = ?
-                WHERE id = ?
-                """,
-                (work["last_seen"], work["rating"], work["memo"], latest["id"]),
-            )
-        elif work["rating"] is not None or work["last_seen"] or work["memo"]:
-            insert_viewing(
-                connection,
-                work_id,
-                work["last_seen"],
-                work["rating"],
-                work["memo"],
-            )
-        refresh_work_summary(connection, work_id)
 
 
 def delete_work(work_id):
@@ -308,6 +281,25 @@ def record_viewing(work_id, viewed_date, rating, memo):
             (work_id,),
         )
         refresh_work_summary(connection, work_id)
+
+
+def update_viewing(viewing_id, viewed_date, rating, memo):
+    """履歴1件を更新し、作品の平均評価と最新情報を再計算する。"""
+    with database() as connection:
+        viewing = connection.execute(
+            "SELECT work_id FROM viewings WHERE id = ?", (viewing_id,)
+        ).fetchone()
+        if viewing is None:
+            return False
+        connection.execute(
+            """
+            UPDATE viewings SET viewed_date = ?, rating = ?, memo = ?
+            WHERE id = ?
+            """,
+            (viewed_date, rating, memo, viewing_id),
+        )
+        refresh_work_summary(connection, viewing["work_id"])
+    return True
 
 
 def delete_viewing(viewing_id):
@@ -386,23 +378,22 @@ def read_form_values(prefix, current=None):
         index=RATING_LABELS.index(number_to_rating(current.get("rating"))),
         key=f"{prefix}_rating",
     )
-    has_date = st.checkbox(
-        "最後に見た日を記録する",
-        value=bool(current.get("last_seen")),
-        key=f"{prefix}_has_date",
+    date_unknown = st.checkbox(
+        "日付不明",
+        key=f"{prefix}_date_unknown",
     )
-    last_seen = None
-    if has_date:
-        default_date = (
-            date.fromisoformat(current["last_seen"])
-            if current.get("last_seen")
-            else date.today()
-        )
-        last_seen = st.date_input(
-            "最後に見た日",
-            value=default_date,
-            key=f"{prefix}_last_seen",
-        ).isoformat()
+    default_date = (
+        date.fromisoformat(current["last_seen"])
+        if current.get("last_seen")
+        else date.today()
+    )
+    selected_date = st.date_input(
+        "最後に見た日",
+        value=default_date,
+        disabled=date_unknown,
+        key=f"{prefix}_last_seen",
+    )
+    last_seen = None if date_unknown else selected_date.isoformat()
     times_seen = st.number_input(
         "回数",
         min_value=0 if prefix.startswith("edit_") else 1,
@@ -614,27 +605,47 @@ def import_works(works):
     return added, updated
 
 
+def reset_record_form(prefix):
+    st.session_state[f"{prefix}_date_unknown"] = False
+    st.session_state[f"{prefix}_date"] = date.today()
+    st.session_state[f"{prefix}_rating"] = RATING_LABELS[0]
+    st.session_state[f"{prefix}_memo"] = ""
+
+
+def toggle_record_form(prefix):
+    state_key = f"record_open_{prefix}"
+    is_open = not st.session_state.get(state_key, False)
+    st.session_state[state_key] = is_open
+    if is_open:
+        reset_record_form(prefix)
+
+
 def render_record_form(work_id, prefix):
     """作品の履歴を入力し、保存ボタンで新しい記録を追加する。"""
-    has_date = st.checkbox(
-        "見た日を記録する",
-        value=True,
-        key=f"{prefix}_has_date",
+    date_unknown = st.checkbox(
+        "日付不明",
+        key=f"{prefix}_date_unknown",
     )
-    viewed_date = None
-    if has_date:
-        viewed_date = st.date_input(
-            "見た日",
-            value=date.today(),
-            key=f"{prefix}_date",
-        ).isoformat()
+    viewed_date = st.date_input(
+        "見た日",
+        disabled=date_unknown,
+        key=f"{prefix}_date",
+    ).isoformat()
+    if date_unknown:
+        viewed_date = None
     rating_label = st.selectbox(
         "評価",
         RATING_LABELS,
         key=f"{prefix}_rating",
     )
     memo = st.text_area("感想メモ", key=f"{prefix}_memo")
-    if st.button("保存", key=f"{prefix}_save"):
+    with st.container(horizontal=True, vertical_alignment="center", gap="small"):
+        save_clicked = st.button("保存", key=f"{prefix}_save")
+        cancel_clicked = st.button("キャンセル", key=f"{prefix}_cancel")
+    if cancel_clicked:
+        st.session_state[f"record_open_{prefix}"] = False
+        st.rerun()
+    if save_clicked:
         record_viewing(
             work_id,
             viewed_date,
@@ -642,8 +653,113 @@ def render_record_form(work_id, prefix):
             memo.strip(),
         )
         st.session_state[f"record_open_{prefix}"] = False
-        st.session_state["record_saved"] = True
+        st.session_state["success_message"] = "記録を保存しました。"
         st.rerun()
+
+
+def render_work_editor(work):
+    work_id = work["id"]
+    prefix = f"work_edit_{work_id}"
+    with st.expander("作品情報を編集", expanded=True):
+        title = st.text_input(
+            "作品名（必須）",
+            key=f"{prefix}_title",
+        ).strip()
+        reading = st.text_input(
+            "よみがな（任意）",
+            key=f"{prefix}_reading",
+        ).strip()
+        genre = st.selectbox(
+            "ジャンル",
+            GENRES,
+            key=f"{prefix}_genre",
+        )
+        progress = st.text_area(
+            "進捗メモ（任意）",
+            key=f"{prefix}_progress",
+        ).strip()
+        with st.container(horizontal=True, vertical_alignment="center", gap="small"):
+            save_clicked = st.button("保存", key=f"{prefix}_save")
+            cancel_clicked = st.button("キャンセル", key=f"{prefix}_cancel")
+        if cancel_clicked:
+            st.session_state["editing_work_id"] = None
+            st.session_state["pending_delete_work_id"] = None
+            st.rerun()
+        if save_clicked:
+            if not title:
+                st.error("作品名を入力してください。")
+            else:
+                try:
+                    update_work_info(work_id, title, reading, genre, progress)
+                except sqlite3.IntegrityError:
+                    st.error("同じ作品名・ジャンルの記録があります。")
+                else:
+                    st.session_state["editing_work_id"] = None
+                    st.session_state["pending_delete_work_id"] = None
+                    st.session_state["success_message"] = "作品情報を保存しました。"
+                    st.rerun()
+
+        st.divider()
+        st.markdown("#### 作品を削除")
+        if st.button("作品を削除", key=f"{prefix}_delete"):
+            st.session_state["pending_delete_work_id"] = work_id
+        if st.session_state.get("pending_delete_work_id") == work_id:
+            st.warning("この作品と、すべての記録を削除しますか？削除すると元に戻せません。")
+            with st.container(
+                horizontal=True,
+                vertical_alignment="center",
+                gap="small",
+            ):
+                if st.button("削除する", key=f"{prefix}_confirm_delete"):
+                    delete_work(work_id)
+                    st.session_state["editing_work_id"] = None
+                    st.session_state["pending_delete_work_id"] = None
+                    st.session_state["success_message"] = "作品を削除しました。"
+                    st.rerun()
+                if st.button("キャンセル", key=f"{prefix}_cancel_delete"):
+                    st.session_state["pending_delete_work_id"] = None
+                    st.rerun()
+
+
+def render_viewing_editor(history):
+    viewing_id = history["id"]
+    prefix = f"viewing_edit_{viewing_id}"
+    date_unknown = st.checkbox(
+        "日付不明",
+        key=f"{prefix}_date_unknown",
+    )
+    viewed_date = st.date_input(
+        "見た日",
+        disabled=date_unknown,
+        key=f"{prefix}_date",
+    )
+    rating_label = st.selectbox(
+        "評価",
+        RATING_LABELS,
+        key=f"{prefix}_rating",
+    )
+    memo = st.text_area("感想メモ", key=f"{prefix}_memo")
+    with st.container(horizontal=True, vertical_alignment="center", gap="small"):
+        save_clicked = st.button("保存", key=f"{prefix}_save")
+        cancel_clicked = st.button("キャンセル", key=f"{prefix}_cancel")
+    if cancel_clicked:
+        st.session_state["editing_viewing_id"] = None
+        st.rerun()
+    if save_clicked:
+        updated = update_viewing(
+            viewing_id,
+            None if date_unknown else viewed_date.isoformat(),
+            rating_to_number(rating_label),
+            memo.strip(),
+        )
+        if updated:
+            st.session_state["editing_viewing_id"] = None
+            st.session_state["success_message"] = "記録を更新しました。"
+            st.rerun()
+        else:
+            st.session_state["editing_viewing_id"] = None
+            st.session_state["error_message"] = "この記録はすでに削除されています。"
+            st.rerun()
 
 
 def render_list_tab():
@@ -713,13 +829,41 @@ def render_list_tab():
                 "text-decoration:underline;color:#12569a;}}</style>",
                 unsafe_allow_html=True,
             )
-            if st.button(
-                work["title"],
-                key=title_button_key,
-                type="tertiary",
+            with st.container(
+                horizontal=True,
+                vertical_alignment="center",
+                gap="small",
             ):
-                st.session_state["selected_work_id"] = work["id"]
-                st.rerun()
+                if st.button(
+                    work["title"],
+                    key=title_button_key,
+                    type="tertiary",
+                ):
+                    st.session_state["selected_work_id"] = work["id"]
+                    st.session_state["editing_work_id"] = None
+                    st.session_state["pending_delete_work_id"] = None
+                    st.rerun()
+                if st.button(
+                    "✎",
+                    key=f"edit_work_{work['id']}",
+                    help="作品情報を編集",
+                ):
+                    if st.session_state.get("editing_work_id") == work["id"]:
+                        st.session_state["editing_work_id"] = None
+                        st.session_state["pending_delete_work_id"] = None
+                    else:
+                        st.session_state["editing_work_id"] = work["id"]
+                        st.session_state["pending_delete_work_id"] = None
+                        st.session_state[f"work_edit_{work['id']}_title"] = work["title"]
+                        st.session_state[f"work_edit_{work['id']}_reading"] = work[
+                            "reading"
+                        ]
+                        st.session_state[f"work_edit_{work['id']}_genre"] = work[
+                            "genre"
+                        ]
+                        st.session_state[f"work_edit_{work['id']}_progress"] = work[
+                            "progress"
+                        ]
             st.markdown(stars_html(work["average_rating"]), unsafe_allow_html=True)
             st.caption(
                 f"{work['genre']} ・ {average_to_text(work['average_rating'])} ・ "
@@ -738,16 +882,20 @@ def render_list_tab():
             record_prefix = f"list_record_{work['id']}"
             record_state_key = f"record_open_{record_prefix}"
             if st.button("記録", key=f"open_record_{work['id']}"):
-                st.session_state[record_state_key] = not st.session_state.get(
-                    record_state_key, False
-                )
+                toggle_record_form(record_prefix)
             if st.session_state.get(record_state_key, False):
                 render_record_form(work["id"], record_prefix)
+            if st.session_state.get("editing_work_id") == work["id"]:
+                render_work_editor(work)
 
 
 def render_detail(work_id):
+    record_prefix = f"detail_record_{work_id}"
     if st.button("一覧に戻る", key="return_to_list"):
         st.session_state["selected_work_id"] = None
+        st.session_state["editing_viewing_id"] = None
+        st.session_state["pending_delete_viewing_id"] = None
+        st.session_state[f"record_open_{record_prefix}"] = False
         st.rerun()
     work = get_work(work_id)
     if work is None:
@@ -763,12 +911,9 @@ def render_detail(work_id):
     if work["progress"]:
         st.write(f"進捗メモ：{work['progress']}")
 
-    record_prefix = f"detail_record_{work_id}"
     record_state_key = f"record_open_{record_prefix}"
     if st.button("記録を追加", key=f"toggle_detail_record_{work_id}"):
-        st.session_state[record_state_key] = not st.session_state.get(
-            record_state_key, False
-        )
+        toggle_record_form(record_prefix)
     if st.session_state.get(record_state_key, False):
         render_record_form(work_id, record_prefix)
 
@@ -789,9 +934,57 @@ def render_detail(work_id):
                 st.write(history["memo"])
             else:
                 st.caption("感想メモなし")
-            if st.button("この記録を削除", key=f"delete_viewing_{history['id']}"):
-                delete_viewing(history["id"])
-                st.rerun()
+            with st.container(
+                horizontal=True,
+                vertical_alignment="center",
+                gap="small",
+            ):
+                if st.button("編集", key=f"edit_viewing_{history['id']}"):
+                    prefix = f"viewing_edit_{history['id']}"
+                    st.session_state["editing_viewing_id"] = history["id"]
+                    st.session_state["pending_delete_viewing_id"] = None
+                    st.session_state[f"{prefix}_date_unknown"] = not bool(
+                        history["viewed_date"]
+                    )
+                    st.session_state[f"{prefix}_date"] = (
+                        date.fromisoformat(history["viewed_date"])
+                        if history["viewed_date"]
+                        else date.today()
+                    )
+                    st.session_state[f"{prefix}_rating"] = number_to_rating(
+                        history["rating"]
+                    )
+                    st.session_state[f"{prefix}_memo"] = history["memo"]
+                if st.button("削除", key=f"delete_viewing_{history['id']}"):
+                    st.session_state["pending_delete_viewing_id"] = history["id"]
+            if st.session_state.get("pending_delete_viewing_id") == history["id"]:
+                st.warning(
+                    "この記録を削除しますか？削除すると元に戻せません。"
+                )
+                with st.container(
+                    horizontal=True,
+                    vertical_alignment="center",
+                    gap="small",
+                ):
+                    if st.button(
+                        "削除する",
+                        key=f"confirm_delete_viewing_{history['id']}",
+                    ):
+                        delete_viewing(history["id"])
+                        st.session_state["pending_delete_viewing_id"] = None
+                        if st.session_state.get("editing_viewing_id") == history["id"]:
+                            st.session_state["editing_viewing_id"] = None
+                        st.session_state["success_message"] = "記録を削除しました。"
+                        st.rerun()
+                    if st.button(
+                        "キャンセル",
+                        key=f"cancel_delete_viewing_{history['id']}",
+                    ):
+                        st.session_state["pending_delete_viewing_id"] = None
+                        st.rerun()
+            if st.session_state.get("editing_viewing_id") == history["id"]:
+                with st.expander("記録を編集", expanded=True):
+                    render_viewing_editor(history)
 
 
 def render_add_tab():
@@ -804,52 +997,13 @@ def render_add_tab():
             try:
                 save_new_work(work)
             except sqlite3.IntegrityError:
-                st.error("同じ作品名・ジャンルの記録があります。編集・削除タブをご利用ください。")
+                st.error(
+                    "同じ作品名・ジャンルの作品がすでにあります。"
+                    "既存作品の編集は一覧の鉛筆ボタンから行えます。"
+                )
             else:
-                st.success("作品を保存しました。")
-
-
-def render_edit_tab():
-    works = get_works()
-    if not works:
-        st.info("編集できる作品がありません。")
-        return
-    selected_id = st.selectbox(
-        "編集する作品",
-        [work["id"] for work in works],
-        format_func=lambda work_id: next(
-            f"{work['title']}（{work['genre']}）"
-            for work in works
-            if work["id"] == work_id
-        ),
-    )
-    current = next(work for work in works if work["id"] == selected_id)
-    st.subheader("内容を編集")
-    edited = read_form_values(f"edit_{selected_id}", current)
-    if st.button("変更を保存", key=f"edit_save_{selected_id}"):
-        if not edited["title"]:
-            st.error("作品名を入力してください。")
-        else:
-            try:
-                update_work(selected_id, edited)
-            except sqlite3.IntegrityError:
-                st.error("同じ作品名・ジャンルの記録があります。")
-            else:
-                st.success("変更を保存しました。")
-
-    st.divider()
-    st.subheader("作品を削除")
-    confirmed = st.checkbox(
-        "この作品を削除することを確認しました",
-        key=f"delete_confirm_{selected_id}",
-    )
-    if st.button("削除", key=f"delete_{selected_id}"):
-        if not confirmed:
-            st.warning("削除するには確認チェックを付けてください。")
-        else:
-            delete_work(selected_id)
-            st.success("作品を削除しました。")
-            st.rerun()
+                st.session_state["success_message"] = "作品を保存しました。"
+                st.rerun()
 
 
 def render_backup_tab():
@@ -884,21 +1038,21 @@ st.set_page_config(page_title="作品記録", page_icon="📚", layout="wide")
 initialize_database()
 st.sidebar.caption("このアプリは公開URLから誰でも閲覧・編集できます。")
 
-if st.session_state.pop("record_saved", False):
-    st.success("記録を保存しました。")
+success_message = st.session_state.pop("success_message", None)
+if success_message:
+    st.success(success_message)
+error_message = st.session_state.pop("error_message", None)
+if error_message:
+    st.error(error_message)
 
 if st.session_state.get("selected_work_id") is not None:
     render_detail(st.session_state["selected_work_id"])
 else:
     st.title("作品記録")
-    list_tab, add_tab, edit_tab, backup_tab = st.tabs(
-        ("一覧・検索", "追加", "編集・削除", "バックアップ")
-    )
+    list_tab, add_tab, backup_tab = st.tabs(("一覧・検索", "追加", "バックアップ"))
     with list_tab:
         render_list_tab()
     with add_tab:
         render_add_tab()
-    with edit_tab:
-        render_edit_tab()
     with backup_tab:
         render_backup_tab()
